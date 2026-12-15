@@ -13,6 +13,8 @@ import net.runelite.client.ui.overlay.OverlayPosition;
 
 class BetterBossHealthBarOverlay extends Overlay {
     private static final int NAME_GAP = 2;
+    private static final int EXTRA_BAR_GAP = 3;
+    private static final int MIN_EXTRA_BAR_HEIGHT = 3;
     private static final float[] GRADIENT_STOPS = {0f, 0.5f, 1f};
     private static final Color GLOSS_TOP = new Color(255, 255, 255, 80);
     private static final Color GLOSS_BOTTOM = new Color(255, 255, 255, 0);
@@ -23,6 +25,7 @@ class BetterBossHealthBarOverlay extends Overlay {
 
     private Font nameFont;
     private int nameFontSize = -1;
+    private BarStyle nameFontStyle;
     private Font hpFont;
     private int hpFontSize = -1;
 
@@ -30,8 +33,6 @@ class BetterBossHealthBarOverlay extends Overlay {
     private HpDisplay hpTextDisplay;
     private int hpTextCurrent = -1;
     private int hpTextMax = -1;
-
-    private Color healthColor;
 
     @Inject
     BetterBossHealthBarOverlay(BetterBossHealthBarPlugin plugin, BetterBossHealthBarConfig config) {
@@ -58,6 +59,10 @@ class BetterBossHealthBarOverlay extends Overlay {
     public OverlayPosition getPreferredPosition() {
         OverlayPosition position = super.getPreferredPosition();
         return position != null ? position : OverlayPosition.TOP_CENTER;
+    }
+
+    static int extraBarHeight(int barHeight) {
+        return Math.max(MIN_EXTRA_BAR_HEIGHT, Math.round(barHeight / 3f));
     }
 
     @Override
@@ -114,24 +119,52 @@ class BetterBossHealthBarOverlay extends Overlay {
             float flash = state.flashAlpha(now, config.hitFlashDuration());
             Color flashColor = flash > 0 ? scaleAlpha(config.hitFlashColor(), flash) : null;
 
-            healthColor = state.isShield() ? config.shieldColor() : config.healthColor();
-
-            if (config.style() == BarStyle.RUNESCAPE_3) {
-                drawRunescape3(g, barY, width, outerHeight, border, breakpoints, state.getFill(), state.getBuffer(), flashColor);
-            } else {
-                drawOldSchool(g, barY, width, outerHeight, border, breakpoints, state.getFill(), state.getBuffer(), flashColor);
-            }
+            boolean useGameBarColors = !config.preview();
+            Color mainFillColor = useGameBarColors && state.getFillColor() != null ? state.getFillColor() : config.healthColor();
+            Color mainBufferColor = useGameBarColors && state.getBufferColor() != null ? state.getBufferColor() : config.bufferColor();
+            Color mainBackgroundColor = useGameBarColors && state.getBackgroundColor() != null ? state.getBackgroundColor() : config.backgroundColor();
+            drawBar(g, barY, width, outerHeight, border, breakpoints, state.getFill(), state.getBuffer(), flashColor,
+                    mainFillColor, mainBufferColor, mainBackgroundColor);
 
             drawHpText(g, state, barY + (int) Math.round(barHeight / 16.0), width, outerHeight);
 
-            return new Dimension(width, TOP_PADDING + barY + outerHeight);
+            int totalHeight = TOP_PADDING + barY + outerHeight;
+            if (!config.preview() && state.isExtraActive()) {
+                int extraInnerHeight = extraBarHeight(barHeight);
+                int extraOuterHeight = extraInnerHeight + border * 2;
+                int extraBarY = barY + outerHeight + EXTRA_BAR_GAP;
+
+                Color extraFillColor = state.getExtraFillColor() != null ? state.getExtraFillColor() : config.healthColor();
+                Color extraBufferColor = state.getExtraBufferColor() != null ? state.getExtraBufferColor() : config.bufferColor();
+                Color extraBackgroundColor = state.getExtraBackgroundColor() != null ? state.getExtraBackgroundColor() : config.backgroundColor();
+
+                drawBar(g, extraBarY, width, extraOuterHeight, border, Breakpoints.NONE,
+                        state.getExtraFill(), state.getExtraBuffer(), null,
+                        extraFillColor, extraBufferColor, extraBackgroundColor);
+
+                totalHeight += EXTRA_BAR_GAP + extraOuterHeight;
+            }
+
+            return new Dimension(width, totalHeight);
         } finally {
             g.dispose();
         }
     }
 
+    private void drawBar(Graphics2D g, int y, int width, int height, int border, float[] breakpoints,
+                         double fill, double buffer, Color flashColor,
+                         Color fillColor, Color bufferColor, Color backgroundColor) {
+        if (config.style() == BarStyle.RUNESCAPE_3) {
+            drawRunescape3(g, y, width, height, border, breakpoints, fill, buffer, flashColor, fillColor, bufferColor, backgroundColor);
+        } else {
+            drawOldSchool(g, y, width, height, border, breakpoints, fill, buffer, flashColor, fillColor, bufferColor, backgroundColor);
+        }
+    }
+
     // Basic rectangular health bar designed after the health bar found in the Theatre of Blood.
-    private void drawOldSchool(Graphics2D g, int y, int width, int height, int border, float[] breakpoints, double fill, double buffer, Color flashColor) {
+    private void drawOldSchool(Graphics2D g, int y, int width, int height, int border, float[] breakpoints,
+                               double fill, double buffer, Color flashColor,
+                               Color fillColor, Color bufferColor, Color backgroundColor) {
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_OFF);
 
         // Fill positions are measured across the whole bar, then clipped to each segment
@@ -142,7 +175,8 @@ class BetterBossHealthBarOverlay extends Overlay {
         int gap = config.breakpointSize();
 
         if (config.breakpointStyle() == BreakpointStyle.LINE) {
-            drawSegment(g, 0, y, width, height, border, fillEnd, bufferEnd, flashColor);
+            drawSegment(g, 0, y, width, height, border, fillEnd, bufferEnd, flashColor,
+                    fillColor, bufferColor, backgroundColor);
             g.setColor(config.borderColor());
             for (float breakpoint : breakpoints) {
                 int split = innerLeft + Math.round(innerWidth * breakpoint);
@@ -165,13 +199,15 @@ class BetterBossHealthBarOverlay extends Overlay {
             }
 
             if (segmentEnd - segmentStart > border * 2) {
-                drawSegment(g, segmentStart, y, segmentEnd - segmentStart, height, border, fillEnd, bufferEnd, flashColor);
+                drawSegment(g, segmentStart, y, segmentEnd - segmentStart, height, border, fillEnd, bufferEnd,
+                        flashColor, fillColor, bufferColor, backgroundColor);
             }
             segmentStart = nextStart;
         }
     }
 
-    private void drawSegment(Graphics2D g, int x, int y, int w, int h, int border, int fillEnd, int bufferEnd, Color flashColor) {
+    private void drawSegment(Graphics2D g, int x, int y, int w, int h, int border, int fillEnd, int bufferEnd,
+                             Color flashColor, Color fillColor, Color bufferColor, Color backgroundColor) {
         if (border > 0) {
             g.setColor(config.borderColor());
             g.fillRect(x, y, w, border);
@@ -185,11 +221,11 @@ class BetterBossHealthBarOverlay extends Overlay {
         int top = y + border;
         int innerHeight = h - border * 2;
 
-        g.setColor(config.backgroundColor());
+        g.setColor(backgroundColor);
         g.fillRect(left, top, right - left, innerHeight);
 
-        fillSpan(g, config.bufferColor(), fillEnd, bufferEnd, left, right, top, innerHeight);
-        fillSpan(g, healthColor, left, fillEnd, left, right, top, innerHeight);
+        fillSpan(g, bufferColor, fillEnd, bufferEnd, left, right, top, innerHeight);
+        fillSpan(g, fillColor, left, fillEnd, left, right, top, innerHeight);
 
         if (flashColor != null) {
             fillSpan(g, flashColor, left, bufferEnd, left, right, top, innerHeight);
@@ -208,7 +244,9 @@ class BetterBossHealthBarOverlay extends Overlay {
         }
     }
 
-    private void drawRS3Segment(Graphics2D g, float x, float y, float w, float h, float border, float fillEnd, float bufferEnd, Color flashColor) {
+    private void drawRS3Segment(Graphics2D g, float x, float y, float w, float h, float border,
+                                float fillEnd, float bufferEnd, Color flashColor,
+                                Color fillColor, Color bufferColor, Color backgroundColor) {
         float innerX = x + border;
         float innerY = y + border;
         float innerWidth = w - border * 2;
@@ -225,10 +263,9 @@ class BetterBossHealthBarOverlay extends Overlay {
             g.fill(frame);
         }
 
-        Color background = config.backgroundColor();
-        fillLayer(g, inner, bufferEnd, innerRight, innerY, innerHeight, new GradientPaint(0, innerY, darken(background, 0.55f), 0, bottom, background));
-        fillLayer(g, inner, fillEnd, bufferEnd, innerY, innerHeight, bevel(config.bufferColor(), innerY, bottom));
-        fillLayer(g, inner, innerX, fillEnd, innerY, innerHeight, bevel(healthColor, innerY, bottom));
+        fillLayer(g, inner, bufferEnd, innerRight, innerY, innerHeight, new GradientPaint(0, innerY, darken(backgroundColor, 0.55f), 0, bottom, backgroundColor));
+        fillLayer(g, inner, fillEnd, bufferEnd, innerY, innerHeight, bevel(bufferColor, innerY, bottom));
+        fillLayer(g, inner, innerX, fillEnd, innerY, innerHeight, bevel(fillColor, innerY, bottom));
 
         fillLayer(g, inner, innerX, innerRight, innerY, innerHeight / 2, new GradientPaint(0, innerY, GLOSS_TOP, 0, innerY + innerHeight / 2, GLOSS_BOTTOM));
 
@@ -239,7 +276,9 @@ class BetterBossHealthBarOverlay extends Overlay {
 
 
     // A more modern looking health bar with gradient shading and slightly rounder shape. Renders a more modern font.
-    private void drawRunescape3(Graphics2D g, int y, int width, int height, int border, float[] breakpoints, double fill, double buffer, Color flashColor) {
+    private void drawRunescape3(Graphics2D g, int y, int width, int height, int border, float[] breakpoints,
+                                double fill, double buffer, Color flashColor,
+                                Color fillColor, Color bufferColor, Color backgroundColor) {
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
         float innerX = border;
@@ -251,7 +290,8 @@ class BetterBossHealthBarOverlay extends Overlay {
         int gap = config.breakpointSize();
 
         if (config.breakpointStyle() == BreakpointStyle.LINE) {
-            drawRS3Segment(g, 0, y, width, height, border, fillEnd, bufferEnd, flashColor);
+            drawRS3Segment(g, 0, y, width, height, border, fillEnd, bufferEnd, flashColor,
+                    fillColor, bufferColor, backgroundColor);
             g.setColor(config.borderColor());
             for (float breakpoint : breakpoints) {
                 // Snap to whole pixels so anti-aliasing doesn't blur the line
@@ -275,7 +315,8 @@ class BetterBossHealthBarOverlay extends Overlay {
             }
 
             if (segmentEnd - segmentStart > border * 2) {
-                drawRS3Segment(g, segmentStart, y, segmentEnd - segmentStart, height, border, fillEnd, bufferEnd, flashColor);
+                drawRS3Segment(g, segmentStart, y, segmentEnd - segmentStart, height, border, fillEnd, bufferEnd,
+                        flashColor, fillColor, bufferColor, backgroundColor);
             }
             segmentStart = nextStart;
         }
@@ -302,7 +343,8 @@ class BetterBossHealthBarOverlay extends Overlay {
             return;
         }
 
-        String text = getHpText(display, state.getCurrentHp(), state.getMaxHp());
+        HpDisplay effectiveDisplay = state.isMaxHpKnown() ? display : HpDisplay.PERCENT;
+        String text = getHpText(effectiveDisplay, state.getCurrentHp(), state.getMaxHp());
         g.setFont(getHpFont(size));
         FontMetrics fm = g.getFontMetrics();
         int x = (width - fm.stringWidth(text)) / 2;
@@ -316,7 +358,8 @@ class BetterBossHealthBarOverlay extends Overlay {
             hpTextCurrent = current;
             hpTextMax = max;
 
-            String percent = String.format("%.1f%%", current * 100.0 / max);
+            double pct = max > 0 ? current * 100.0 / max : 0.0;
+            String percent = String.format("%.1f%%", pct);
             String value = current + " / " + max;
             switch (display) {
                 case HITPOINTS:
@@ -334,16 +377,20 @@ class BetterBossHealthBarOverlay extends Overlay {
     }
 
     private Font getNameFont(int size) {
-        Font desiredFont = config.style() == BarStyle.RUNESCAPE_3 ? plugin.getRs3Font() : FontManager.getRunescapeFont();
-        if (size != nameFontSize || desiredFont != nameFont) {
+        BarStyle style = config.style();
+        if (size != nameFontSize || style != nameFontStyle || nameFont == null) {
             nameFontSize = size;
-            nameFont = desiredFont.deriveFont((float) size);
+            nameFontStyle = style;
+            Font base = style == BarStyle.RUNESCAPE_3 && plugin.getRs3Font() != null
+                    ? plugin.getRs3Font()
+                    : FontManager.getRunescapeFont();
+            nameFont = base.deriveFont((float) size);
         }
         return nameFont;
     }
 
     private Font getHpFont(int size) {
-        if (size != hpFontSize) {
+        if (size != hpFontSize || hpFont == null) {
             hpFontSize = size;
             hpFont = FontManager.getRunescapeSmallFont().deriveFont((float) size);
         }

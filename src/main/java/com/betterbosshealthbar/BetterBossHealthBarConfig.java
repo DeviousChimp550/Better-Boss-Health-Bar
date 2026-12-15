@@ -14,6 +14,7 @@ import net.runelite.client.config.Units;
 public interface BetterBossHealthBarConfig extends Config {
     String GROUP = "betterbosshealthbar";
     String BREAKPOINTS_KEY = "breakpoints";
+    String PREVIEW_KEY = "preview";
 
     @ConfigSection(
             name = "Health Bar",
@@ -45,7 +46,7 @@ public interface BetterBossHealthBarConfig extends Config {
 
     // Preview Toggle
     @ConfigItem(
-            keyName = "preview",
+            keyName = PREVIEW_KEY,
             name = "Preview",
             description = "Enable a persistent preview when customizing your bar in safe areas.",
             position = 0
@@ -59,7 +60,7 @@ public interface BetterBossHealthBarConfig extends Config {
             keyName = "style",
             name = "Style",
             description = "Old School: flat bar with breakpoints split into separate segments.<br>"
-                    + "Modern: rounded, shaded bar with breakpoints shown as notches.",
+                    + "Runescape 3: rounded, shaded bar with segmented breakpoints.",
             position = 0,
             section = healthbarSection
     )
@@ -88,7 +89,7 @@ public interface BetterBossHealthBarConfig extends Config {
             section = healthbarSection
     )
     default int barWidth() {
-        return 300;
+        return 250;
     }
 
     @Range(min = 2, max = 40)
@@ -115,24 +116,12 @@ public interface BetterBossHealthBarConfig extends Config {
         return new Color(0, 146, 54);
     }
 
-    @ConfigItem(
-            keyName = "shieldColor",
-            name = "Shield Color",
-            description = "Color of the bar while the boss's shield is up",
-            position = 5,
-            section = healthbarSection
-    )
-    default Color shieldColor()
-    {
-        return new Color(0, 180, 160);
-    }
-
     @Alpha
     @ConfigItem(
             keyName = "backgroundColor",
             name = "Background Color",
             description = "Color of the missing health",
-            position = 6,
+            position = 5,
             section = healthbarSection
     )
     default Color backgroundColor() {
@@ -145,7 +134,7 @@ public interface BetterBossHealthBarConfig extends Config {
             keyName = "borderWidth",
             name = "Border Width",
             description = "Thickness of the border. 0 disables the border.",
-            position = 7,
+            position = 6,
             section = healthbarSection
     )
     default int borderWidth() {
@@ -157,11 +146,33 @@ public interface BetterBossHealthBarConfig extends Config {
             keyName = "borderColor",
             name = "Border Color",
             description = "Color of the border and the breakpoint notches",
-            position = 8,
+            position = 7,
             section = healthbarSection
     )
     default Color borderColor() {
         return Color.BLACK;
+    }
+
+    @ConfigItem(
+            keyName = "hideOpponentInfo",
+            name = "Hide Opponent Information",
+            description = "Hide RuneLite's Opponent Information overlay while the boss health bar is shown.",
+            position = 8,
+            section = healthbarSection
+    )
+    default boolean hideOpponentInfo() {
+        return true;
+    }
+
+    @ConfigItem(
+            keyName = "showOnAllTargets",
+            name = "Show on All Targets",
+            description = "Show the health bar for any attackable NPC you fight, not just bosses. Bosses always take priority.",
+            position = 9,
+            section = healthbarSection
+    )
+    default boolean showOnAllTargets() {
+        return false;
     }
 
     // Text Section

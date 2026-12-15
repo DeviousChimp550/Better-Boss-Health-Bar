@@ -14,7 +14,6 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
 import net.runelite.api.events.*;
 import net.runelite.api.gameval.InterfaceID;
-import net.runelite.api.gameval.VarClientID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.widgets.Widget;
@@ -22,6 +21,7 @@ import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.PluginChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.overlay.OverlayManager;
@@ -34,6 +34,10 @@ import net.runelite.client.util.Text;
         tags = {"boss", "health", "healthbar", "hitpoints", "hp", "bar", "hud", "overlay", "pvm", "better", "ui", "combat", "theme"}
 )
 public class BetterBossHealthBarPlugin extends Plugin {
+    static final int GAME_DEFAULT_FILL_RGB = 0x00C800;
+    static final int GAME_DEFAULT_TRAIL_RGB = 0x009000;
+    static final int GAME_DEFAULT_TRACK_RGB = 0xC80000;
+
     @Inject
     private Client client;
 
@@ -48,6 +52,15 @@ public class BetterBossHealthBarPlugin extends Plugin {
 
     @Inject
     private BetterBossHealthBarConfig config;
+
+    @Inject
+    private OpponentInfoOverride opponentInfoOverride;
+
+    @Inject
+    private BossTracker bossTracker;
+
+    @Inject
+    private TobBossBar tobBossBar;
 
     @Getter(AccessLevel.PACKAGE)
     private final HealthBarState state = new HealthBarState();
@@ -71,38 +84,8 @@ public class BetterBossHealthBarPlugin extends Plugin {
 
     private int lastBossVarbit = -1;
 
-    private static final Map<String, Integer> EXTRA_BOSSES = Map.of(
-            "zulrah", 500,
-            "giant mole", 200,
-            "corporeal beast", 2000
-    );
-    private static final int GRACE_TICKS = 12;
-    private static final int NEARBY_DISTANCE = 20; // tiles
-
-    private final Set<NPC> nearbyBosses = new HashSet<>();
-    private final Map<String, Integer> lastKnownHp = new HashMap<>();
-    private int extraSeenTick = -1000;
-
-    private static final Set<Integer> SHIELD_NPC_IDS = Set.of(
-            11719, // Kephri
-            12079, // Muspah
-            12075, // Strange Creature (Quest Muspah)
-            14011, // Hueycoatl
-            9423, // Phosani's Intro
-            377, // Phosani Defeated
-            9418, // Phosani P1
-            9417, // Phosani P2
-            9416, // Phosani P3,
-            11153, // Phosani Alt?
-            9460, // Nightmare Intro
-            9427, // Nightmare P1
-            9426, // Nightmare P2
-            9425 // Nightmare P3
-    );
-
-    private boolean isShield() {
-        return SHIELD_NPC_IDS.contains(client.getVarcIntValue(VarClientID.HPBAR_HUD_LAST_NPC));
-    }
+    private final WidgetColorCache mainBarColorCache = new WidgetColorCache();
+    private final WidgetColorCache extraBarColorCache = new WidgetColorCache();
 
     // Store the dimensions of the original boss bar to restore it later.
     private int originalWidth = -1;
@@ -127,43 +110,58 @@ public class BetterBossHealthBarPlugin extends Plugin {
 
         loadBreakpoints();
         overlayManager.add(overlay);
-
-        // If any white listed bosses are nearby on start, add them to the list.
-        clientThread.invoke(() -> {
-            for (NPC npc : client.getNpcs()) {
-                if (isWhitelisted(npc)) {
-                    nearbyBosses.add(npc);
-                }
-            }
-        });
     }
 
     @Override
     protected void shutDown() {
         overlayManager.remove(overlay);
-        state.reset();
-        clientThread.invoke(this::restoreGameBar);
+        clientThread.invoke(() -> {
+            state.reset();
+            bossTracker.reset();
+            tobBossBar.reset();
+            mainBarColorCache.reset();
+            extraBarColorCache.reset();
+            opponentInfoOverride.release();
+            restoreGameBar();
+        });
 
         // Free up the font references
         rs3Font = null;
         rs3SmallFont = null;
-
-        // Remove any references to bosses on shutdown.
-        nearbyBosses.clear();
-        lastKnownHp.clear();
     }
 
     @Subscribe
     public void onConfigChanged(ConfigChanged event) {
-        if (BetterBossHealthBarConfig.GROUP.equals(event.getGroup())
-                && BetterBossHealthBarConfig.BREAKPOINTS_KEY.equals(event.getKey())) {
-            loadBreakpoints();
+        if (!BetterBossHealthBarConfig.GROUP.equals(event.getGroup())) {
+            return;
         }
+        if (BetterBossHealthBarConfig.BREAKPOINTS_KEY.equals(event.getKey())) {
+            loadBreakpoints();
+        } else if (BetterBossHealthBarConfig.PREVIEW_KEY.equals(event.getKey()) && !config.preview()) {
+            clientThread.invoke(state::reset);
+        }
+    }
+
+    @Subscribe
+    public void onPluginChanged(PluginChanged event) {
+        clientThread.invoke(() -> opponentInfoOverride.onPluginChanged(event.getPlugin()));
     }
 
     @Subscribe
     public void onGameTick(GameTick event) {
         tickCount++;
+        tobBossBar.onGameTick();
+        bossTracker.onGameTick(tickCount);
+    }
+
+    @Subscribe
+    public void onInteractingChanged(InteractingChanged event) {
+        bossTracker.onInteractingChanged(event, tickCount, config.showOnAllTargets());
+    }
+
+    @Subscribe
+    public void onHitsplatApplied(HitsplatApplied event) {
+        bossTracker.onHitsplatApplied(event.getActor(), event.getHitsplat(), tickCount, config.showOnAllTargets());
     }
 
     @Subscribe
@@ -171,49 +169,49 @@ public class BetterBossHealthBarPlugin extends Plugin {
         if (config.preview()) {
             state.update("Yama", 750, 1500, 0, 0, 0);
             state.previewBuffer();
+            state.clearBarColors();
+            state.clearExtraBar();
             return;
         }
 
-        String name;
-        int current;
-        int max;
-
         Widget hp = getGameBar();
         if (hp != null) {
-            // The game is showing it's own bar, use it.
-            name = readBossName();
-            current = client.getVarbitValue(VarbitID.HPBAR_HUD_HP);
-            max = client.getVarbitValue(VarbitID.HPBAR_HUD_BASEHP);
-            state.setShield(isShield());
-        } else {
-            NPC npc = getNearestBoss();
-            if (npc == null) {
-                state.setShield(false); // Whitelisted bosses not supported for shield rendering yet.
-                // No whitelisted boss in range. Keep the bar for a few ticks, then fade out.
-                if (tickCount - extraSeenTick > GRACE_TICKS) {
-                    state.deactivate();
-                }
-                return;
-            }
-
-            extraSeenTick = tickCount;
-
-            name = Text.removeTags(npc.getName());
-            max = EXTRA_BOSSES.get(name.toLowerCase(Locale.ROOT));
-
-            if (npc.isDead()) {
-                current = 0;
-                lastKnownHp.remove(name); // a respawn starts at full health
-            } else if (npc.getHealthScale() > 0 && npc.getHealthRatio() >= 0) {
-                current = (int) Math.ceil(npc.getHealthRatio() * max / (double) npc.getHealthScale());
-                lastKnownHp.put(name, current);
-            } else {
-                // Use last know hp, if it exists. Otherwise, assume it's full.
-                current = lastKnownHp.getOrDefault(name, max);
-            }
+            // The game is showing its own bar, use it.
+            bossTracker.onGameBarActive(client.getVarpValue(VarPlayerID.HPBAR_HUD_NPC));
+            String name = readBossName();
+            int current = client.getVarbitValue(VarbitID.HPBAR_HUD_HP);
+            int max = client.getVarbitValue(VarbitID.HPBAR_HUD_BASEHP);
+            state.update(name, current, max, true, tickCount, System.nanoTime(), config.bufferDelay());
+            updateMainBarColors();
+            updateExtraBar();
+            return;
         }
 
-        state.update(name, current, max, tickCount, System.nanoTime(), config.bufferDelay());
+        bossTracker.onGameBarInactive();
+        if (tobBossBar.isLive()) {
+            bossTracker.onTobBarActive();
+            TobBossBar.Reading tobReading = tobBossBar.read();
+            if (tobReading != null) {
+                // ToB progress values are scaled (e.g. tenths of a percent), so display as percentage.
+                state.update(tobReading.name, tobReading.current, tobReading.max, false,
+                        tickCount, System.nanoTime(), config.bufferDelay());
+                state.clearBarColors();
+                state.clearExtraBar();
+            }
+            return;
+        }
+        tobBossBar.clearBoss();
+
+        BossTracker.Reading reading = bossTracker.read(tickCount, config.showOnAllTargets());
+        if (reading == null) {
+            state.deactivate();
+            return;
+        }
+
+        state.update(reading.name, reading.currentHp, reading.maxHp, reading.maxHpKnown, reading.targetId,
+                tickCount, System.nanoTime(), config.bufferDelay());
+        state.clearBarColors();
+        state.clearExtraBar();
     }
 
     @Subscribe
@@ -236,6 +234,11 @@ public class BetterBossHealthBarPlugin extends Plugin {
     public void onBeforeRender(BeforeRender event) {
         // The game's scripts may unhide pieces at any time, so update them again every frame
         updateGameBar();
+        tobBossBar.update();
+
+        Player player = client.getLocalPlayer();
+        boolean barShown = !config.preview() && (state.isActive() || state.isVisible());
+        opponentInfoOverride.update(config.hideOpponentInfo(), barShown, player != null ? player.getInteracting() : null);
     }
 
     /**
@@ -309,24 +312,148 @@ public class BetterBossHealthBarPlugin extends Plugin {
         breakpointsName = null;
     }
 
+    private void updateMainBarColors() {
+        Color[] colors = mainBarColorCache.read(
+                client.getWidget(InterfaceID.HpbarHud.HEALTH_BAR_REMAINING),
+                client.getWidget(InterfaceID.HpbarHud.HEALTH_BAR_SLIDING),
+                client.getWidget(InterfaceID.HpbarHud.HEALTH_BAR_BACK));
+        if (colors != null) {
+            state.setBarColors(colors[0], colors[1], colors[2]);
+        } else {
+            state.clearBarColors();
+        }
+    }
+
+    private void updateExtraBar() {
+        if (client.getVarpValue(VarPlayerID.HPBAR_HUD_SHOW_EXTRA_BAR) == 0) {
+            state.clearExtraBar();
+            return;
+        }
+
+        int extraMax = client.getVarbitValue(VarbitID.HPBAR_HUD_EXTRA_BASE);
+        if (extraMax <= 0) {
+            state.clearExtraBar();
+            return;
+        }
+
+        int extraCurrent = client.getVarbitValue(VarbitID.HPBAR_HUD_EXTRA_CURRENT);
+        state.updateExtraBar(extraCurrent, extraMax, tickCount, config.bufferDelay());
+
+        Color[] colors = extraBarColorCache.read(
+                client.getWidget(InterfaceID.HpbarHud.HEALTH_BAR_REMAINING_EXTRA),
+                client.getWidget(InterfaceID.HpbarHud.HEALTH_BAR_SLIDING_EXTRA),
+                client.getWidget(InterfaceID.HpbarHud.HEALTH_BAR_BACK_EXTRA));
+        if (colors != null) {
+            state.setExtraBarColors(colors[0], colors[1], colors[2]);
+        } else {
+            state.setExtraBarColors(null, null, null);
+        }
+    }
+
+    /**
+     * Resolves a game health bar's widget RGB values into {fill, buffer, background} colors,
+     * returning null when unpainted or matching the game's default boss bar palette so the
+     * user's configured colors are used instead.
+     */
+    static Color[] resolveGameBarColors(int fillRgb, int trailRgb, int trackRgb) {
+        int fill = fillRgb & 0xFFFFFF;
+        int trail = trailRgb & 0xFFFFFF;
+        int track = trackRgb & 0xFFFFFF;
+
+        if (fill == 0) {
+            return null;
+        }
+        if (fill == GAME_DEFAULT_FILL_RGB && trail == GAME_DEFAULT_TRAIL_RGB && track == GAME_DEFAULT_TRACK_RGB) {
+            return null;
+        }
+        return new Color[]{
+                new Color(fill),
+                trail != 0 ? new Color(trail) : null,
+                new Color(track)
+        };
+    }
+
+    private static final class WidgetColorCache {
+        private int lastFillRgb = -1;
+        private int lastTrailRgb = -1;
+        private int lastTrackRgb = -1;
+        private Color[] cached;
+
+        Color[] read(Widget fill, Widget trail, Widget track) {
+            if (fill == null || trail == null || track == null) {
+                return null;
+            }
+            int fillRgb = fill.getTextColor() & 0xFFFFFF;
+            int trailRgb = trail.getTextColor() & 0xFFFFFF;
+            int trackRgb = track.getTextColor() & 0xFFFFFF;
+            if (fillRgb != lastFillRgb || trailRgb != lastTrailRgb || trackRgb != lastTrackRgb) {
+                lastFillRgb = fillRgb;
+                lastTrailRgb = trailRgb;
+                lastTrackRgb = trackRgb;
+                cached = resolveGameBarColors(fillRgb, trailRgb, trackRgb);
+            }
+            return cached;
+        }
+
+        void reset() {
+            lastFillRgb = -1;
+            lastTrailRgb = -1;
+            lastTrackRgb = -1;
+            cached = null;
+        }
+    }
+
     private String readBossName() {
+        String hpName = null;
+        String npcName = null;
+
         int npcId = client.getVarpValue(VarPlayerID.HPBAR_HUD_NPC);
         if (npcId > 0) {
-            NPCComposition npc = client.getNpcDefinition(npcId);
-            if (npc != null && npc.getName() != null) {
-                return Text.removeTags(npc.getName());
+            NPCComposition base = client.getNpcDefinition(npcId);
+            if (base != null) {
+                NPCComposition transformed = base.getConfigs() != null ? base.transform() : null;
+                NPCComposition active = transformed != null ? transformed : base;
+
+                hpName = active.getStringValue(ParamID.NPC_HP_NAME);
+                if (!hasValidName(hpName) && active != base) {
+                    hpName = base.getStringValue(ParamID.NPC_HP_NAME);
+                }
+
+                npcName = active.getName();
+                if (!hasValidName(npcName) && active != base) {
+                    npcName = base.getName();
+                }
             }
         }
 
         Widget nameWidget = client.getWidget(InterfaceID.HpbarHud.CREATURE_NAME);
-        if (nameWidget != null) {
-            String text = nameWidget.getText();
-            if (text != null && !text.isEmpty()) {
-                return Text.removeTags(text);
-            }
-        }
+        String widgetText = nameWidget != null ? nameWidget.getText() : null;
 
+        return resolveBossName(hpName, npcName, widgetText);
+    }
+
+    static String resolveBossName(String hpName, String npcName, String widgetText) {
+        if (hasValidName(hpName)) {
+            return Text.removeTags(hpName).trim();
+        }
+        if (hasValidName(npcName)) {
+            return Text.removeTags(npcName).trim();
+        }
+        if (hasValidName(widgetText)) {
+            return Text.removeTags(widgetText).trim();
+        }
         return "";
+    }
+
+    /**
+     * The game client represents missing NPC names as the literal string "null".
+     */
+    static boolean hasValidName(String name) {
+        if (name == null) {
+            return false;
+        }
+        String cleaned = Text.removeTags(name).trim();
+        return !cleaned.isEmpty() && !"null".equalsIgnoreCase(cleaned);
     }
 
     private void restoreGameBar() {
@@ -347,47 +474,36 @@ public class BetterBossHealthBarPlugin extends Plugin {
 
     @Subscribe
     public void onNpcSpawned(NpcSpawned event) {
-        NPC npc = event.getNpc();
-        if (isWhitelisted(npc)) {
-            nearbyBosses.add(npc);
-        }
+        tobBossBar.onNpcSpawned(event.getNpc());
+        bossTracker.onNpcSpawned(event.getNpc(), tickCount);
+    }
+
+    @Subscribe
+    public void onNpcChanged(NpcChanged event) {
+        tobBossBar.onNpcChanged(event.getNpc());
     }
 
     @Subscribe
     public void onNpcDespawned(NpcDespawned event) {
-        nearbyBosses.remove(event.getNpc());
+        tobBossBar.onNpcDespawned(event.getNpc());
+        bossTracker.onNpcDespawned(event.getNpc(), tickCount);
     }
 
     @Subscribe
     public void onGameStateChanged(GameStateChanged event) {
-        // NPCs that left are removed by despawn events, so only clear on a full reset
-        if (event.getGameState() == GameState.HOPPING || event.getGameState() == GameState.LOGIN_SCREEN) {
-            nearbyBosses.clear();
-            lastKnownHp.clear();
+        GameState gameState = event.getGameState();
+        if (gameState == GameState.LOADING) {
+            bossTracker.onSceneLoading();
+        } else if (gameState == GameState.LOGGED_IN) {
+            bossTracker.onLoggedIn();
+        } else if (gameState == GameState.HOPPING || gameState == GameState.LOGIN_SCREEN) {
+            tobBossBar.reset();
+            bossTracker.reset();
+            mainBarColorCache.reset();
+            extraBarColorCache.reset();
+            state.reset();
+            opponentInfoOverride.release();
         }
-    }
-
-    private boolean isWhitelisted(NPC npc) {
-        String npcName = npc.getName();
-        return npcName != null && EXTRA_BOSSES.containsKey(Text.removeTags(npcName).toLowerCase(Locale.ROOT));
-    }
-
-    private NPC getNearestBoss() {
-        Player player = client.getLocalPlayer();
-        if (player == null) {
-            return null;
-        }
-
-        NPC nearest = null;
-        int best = NEARBY_DISTANCE + 1;
-        for (NPC npc : nearbyBosses) {
-            int distance = npc.getWorldLocation().distanceTo(player.getWorldLocation());
-            if (distance < best) {
-                best = distance;
-                nearest = npc;
-            }
-        }
-        return nearest;
     }
 
     @Provides
